@@ -50,17 +50,13 @@ logs/
 data/raw/*
 data/processed/*
 data/staging/*
+data/.spark-temp/
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 !data/staging/.gitkeep
 
-# SQLite databases
-db/*.sqlite
-db/*.db
-
-# Environment variables
-.env
-.env.local
+# Jupyter
+.ipynb_checkpoints/
 
 # OS
 .DS_Store
