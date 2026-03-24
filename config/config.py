@@ -11,10 +11,22 @@ Example datasets:
 - YouTube Trending: asaniczka/trending-youtube-videos-113-countries (multiple CSVs, country-specific, 2.3GB total)
 """
 
+import os
 from datetime import datetime
 
 # Generate extraction date for file naming
 extraction_date = datetime.now().strftime("%Y%m%d")
+
+# ---------------------------------------------------------------------------
+# Redis configuration
+# ---------------------------------------------------------------------------
+REDIS_CONFIG = {
+    "host": os.getenv("REDIS_HOST", "localhost"),
+    "port": int(os.getenv("REDIS_PORT", 6379)),
+    "db": int(os.getenv("REDIS_DB", 0)),
+    # TTL in seconds: 24 h default — keeps hot data fresh without manual eviction
+    "ttl": int(os.getenv("REDIS_TTL", 86400)),
+}
 
 # Kaggle dataset configurations
 DATA_CONFIGS = {

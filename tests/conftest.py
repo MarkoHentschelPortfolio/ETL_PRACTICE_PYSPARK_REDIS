@@ -3,6 +3,7 @@
 import sys
 import os
 import pytest
+import fakeredis
 from pathlib import Path
 from pyspark.sql import SparkSession
 
@@ -28,6 +29,17 @@ def spark():
     session.sparkContext.setLogLevel("ERROR")
     yield session
     session.stop()
+
+
+# ---------------------------------------------------------------------------
+# Shared fakeredis client (function-scoped: fresh state per test)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def redis_client():
+    """Isolated fakeredis client — no live Redis server required."""
+    return fakeredis.FakeRedis(decode_responses=True)
+
 
 
 # ---------------------------------------------------------------------------

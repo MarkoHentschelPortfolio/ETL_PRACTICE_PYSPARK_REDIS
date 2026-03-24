@@ -1,11 +1,8 @@
-"""Tests for extract module (KaggleExtractor and save_raw_data)."""
+"""Tests for extract module (KaggleExtractor)."""
 
-import json
 import pytest
-import pandas as pd
-from pathlib import Path
 from unittest.mock import patch
-from src.extract import KaggleExtractor, save_raw_data
+from src.extract import KaggleExtractor
 
 
 # ---------------------------------------------------------------------------
@@ -40,36 +37,3 @@ def test_download_dataset_propagates_exception():
     with patch('src.extract.kagglehub.dataset_download', side_effect=RuntimeError('network error')):
         with pytest.raises(RuntimeError, match='network error'):
             KaggleExtractor().download_dataset('owner/dataset')
-
-
-# ---------------------------------------------------------------------------
-# save_raw_data
-# ---------------------------------------------------------------------------
-
-def test_save_raw_data_csv(tmp_path, sample_records):
-    """save_raw_data writes a valid CSV from a pandas DataFrame."""
-    df = pd.DataFrame(sample_records)
-    out = tmp_path / 'raw.csv'
-    save_raw_data(df, str(out), format='csv')
-    assert out.exists()
-    df_back = pd.read_csv(out)
-    assert len(df_back) == 3
-    assert 'name' in df_back.columns
-
-
-def test_save_raw_data_json_metadata(tmp_path, sample_records):
-    """save_raw_data JSON output contains extracted_at and record_count."""
-    df = pd.DataFrame(sample_records)
-    out = tmp_path / 'raw.json'
-    save_raw_data(df, str(out), format='json')
-    content = json.loads(out.read_text())
-    assert 'extracted_at' in content
-    assert content['record_count'] == 3
-
-
-def test_save_raw_data_creates_parent_dirs(tmp_path, sample_records):
-    """save_raw_data creates missing parent directories automatically."""
-    df = pd.DataFrame(sample_records)
-    nested = tmp_path / 'a' / 'b' / 'raw.csv'
-    save_raw_data(df, str(nested), format='csv')
-    assert nested.exists()

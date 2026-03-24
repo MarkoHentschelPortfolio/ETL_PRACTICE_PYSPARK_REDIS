@@ -1,16 +1,11 @@
-"""Tests for load module — empty-guard and write behaviour.
-
-Full happy-path tests for save_to_parquet and upsert_to_jdbc live in
-test_load_spark.py.  This file covers ValueError guards, append mode,
-and the save_to_delta writer path.
-"""
+"""Tests for load module — parquet empty-guard and write behaviour."""
 
 import pytest
 import tempfile
 import shutil
 from pathlib import Path
 from pyspark.sql import types as T
-from src.load import save_to_parquet, save_to_delta
+from src.load import save_to_parquet
 
 # spark fixture is provided by conftest.py (session-scoped)
 
@@ -42,13 +37,6 @@ def test_save_to_parquet_empty_raises(spark, temp_dir):
     empty = spark.createDataFrame([], T.StructType([T.StructField("id", T.IntegerType())]))
     with pytest.raises(ValueError, match="empty"):
         save_to_parquet(empty, path=f"{temp_dir}/out")
-
-
-def test_save_to_delta_empty_raises(spark, temp_dir):
-    """save_to_delta raises ValueError for an empty DataFrame."""
-    empty = spark.createDataFrame([], T.StructType([T.StructField("id", T.IntegerType())]))
-    with pytest.raises(ValueError, match="empty"):
-        save_to_delta(empty, path=f"{temp_dir}/delta_out")
 
 
 # ---------------------------------------------------------------------------

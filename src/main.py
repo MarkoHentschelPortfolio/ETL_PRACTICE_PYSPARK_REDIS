@@ -8,8 +8,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.spark_session import get_spark_session, stop_spark_session
 from src.extract import KaggleExtractor
 from src.transform import DataTransformer
-from src.load import save_to_parquet
-from config.config import DATA_CONFIGS
+from src.load import save_to_parquet, save_to_redis
+from config.config import DATA_CONFIGS, REDIS_CONFIG
 
 # Load environment variables
 load_dotenv()
@@ -106,6 +106,31 @@ try:
             tables = processor.run()
             for name, df in tables.items():
                 print(f"✓ {name}: {df.count()} rows")
+            print()
+
+            # LOAD → REDIS — write hot analytics tables to Redis for fast access
+            print("=== LOADING TO REDIS ===")
+            redis_tables = [
+                "agg_tag_country_engagement",
+                "agg_country_day_summary",
+                "f_youtube_trending",
+            ]
+            for table_name in redis_tables:
+                if table_name not in tables:
+                    print(f"  ⚠ {table_name} not found in processor output, skipping")
+                    continue
+                try:
+                    n_keys = save_to_redis(
+                        df=tables[table_name],
+                        table_name=table_name,
+                        host=REDIS_CONFIG["host"],
+                        port=REDIS_CONFIG["port"],
+                        db=REDIS_CONFIG["db"],
+                        ttl=REDIS_CONFIG["ttl"],
+                    )
+                    print(f"✓ {table_name}: {n_keys} keys written to Redis")
+                except Exception as redis_err:
+                    print(f"✗ Redis load failed for {table_name}: {redis_err}")
             print()
 
         except Exception as e:

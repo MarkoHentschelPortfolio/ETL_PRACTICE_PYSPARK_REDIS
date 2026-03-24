@@ -476,3 +476,155 @@ class DataExplorer:
 
         print("=" * 70)
 
+
+# ---------------------------------------------------------------------------
+# RedisReader  — showcase read-back from the Redis hot-store
+# ---------------------------------------------------------------------------
+
+class RedisReader:
+    """
+    Read-back layer demonstrating how downstream consumers (APIs, dashboards)
+    query the Redis hot-store populated by the ETL pipeline.
+
+    All methods return plain Python objects (list / dict) so they work equally
+    well in notebooks and plain scripts without a Spark dependency.
+
+    Typical notebook usage::
+
+        from src.analyze import RedisReader
+        reader = RedisReader()                        # connects to localhost:6379
+
+        # Top-10 tags for Germany
+        tags = reader.top_tags("DE", top_n=10)
+        for tag, score in tags:
+            print(f"{score:.4f}  {tag}")
+
+        # Country-day summary for US on 2026-03-01
+        summary = reader.country_day_summary("US", "2026-03-01")
+        print(summary)
+
+        # Top-ranked videos for Japan
+        videos = reader.top_videos("JP", top_n=5)
+        for v in videos:
+            print(v["title"], v["daily_rank"])
+    """
+
+    def __init__(
+        self,
+        host: str = "localhost",
+        port: int = 6379,
+        db: int = 0,
+    ) -> None:
+        from src.redis_client import get_client, ping as redis_ping
+
+        self._client = get_client(host=host, port=port, db=db)
+        if not redis_ping(self._client):
+            raise ConnectionError(f"Cannot reach Redis at {host}:{port}")
+
+    # ------------------------------------------------------------------ tags
+
+    def top_tags(self, country: str, top_n: int = 10) -> list[tuple[str, float]]:
+        """
+        Return the top-N tags for a country ordered by avg_engagement_score.
+
+        Uses ZREVRANGE with WITHSCORES on the Sorted Set written by
+        ``save_to_redis("agg_tag_country_engagement")``.
+
+        Args:
+            country: Two-letter country code (e.g. ``"US"``, ``"DE"``).
+            top_n:   Maximum number of tags to return (default 10).
+
+        Returns:
+            List of ``(tag, score)`` tuples, highest score first.
+        """
+        key = f"trending:tag:{country}"
+        raw = self._client.zrevrange(key, 0, top_n - 1, withscores=True)
+        return [(tag, score) for tag, score in raw]
+
+    def all_tag_countries(self) -> list[str]:
+        """
+        List all country codes that have tag data in Redis.
+
+        Returns:
+            Sorted list of country codes.
+        """
+        keys = self._client.keys("trending:tag:*")
+        return sorted(k.split(":")[-1] for k in keys)
+
+    # -------------------------------------------------------- country summary
+
+    def country_day_summary(self, country: str, date: str) -> dict:
+        """
+        Retrieve the aggregated summary for a specific country and date.
+
+        Uses HGETALL on the Hash written by
+        ``save_to_redis("agg_country_day_summary")``.
+
+        Args:
+            country: Two-letter country code.
+            date:    Date string matching the ``snapshot_date`` column
+                     (e.g. ``"2026-03-01"``).
+
+        Returns:
+            Dict of field → value strings, or an empty dict if not found.
+        """
+        key = f"summary:{country}:{date}"
+        return self._client.hgetall(key)
+
+    def country_day_keys(self, country: str) -> list[str]:
+        """
+        List all available snapshot dates for a country.
+
+        Args:
+            country: Two-letter country code.
+
+        Returns:
+            Sorted list of date strings.
+        """
+        keys = self._client.keys(f"summary:{country}:*")
+        # Extract the date part (last segment) from "summary:{country}:{date}"
+        return sorted(k.split(":", 2)[-1] for k in keys)
+
+    # ----------------------------------------------------------- top videos
+
+    def top_videos(self, country: str, top_n: int = 10) -> list[dict]:
+        """
+        Return the top-N stored videos for a country, ordered by daily_rank.
+
+        Uses KEYS + HGETALL on the Hashes written by
+        ``save_to_redis("f_youtube_trending")``.
+
+        Note: KEYS is used here for simplicity in the showcase; in production
+        use a Sorted Set index or server-side Lua to avoid full-key scans.
+
+        Args:
+            country: Two-letter country code.
+            top_n:   Maximum number of videos to return (default 10).
+
+        Returns:
+            List of dicts (one per video), sorted by ``daily_rank`` ascending.
+        """
+        pattern = f"video:{country}:*"
+        keys = self._client.keys(pattern)
+        if not keys:
+            return []
+
+        pipe = self._client.pipeline(transaction=False)
+        for k in keys:
+            pipe.hgetall(k)
+        results = pipe.execute()
+
+        videos = [fields for fields in results if fields]
+        videos.sort(key=lambda v: int(v.get("daily_rank", 9999)))
+        return videos[:top_n]
+
+    def available_video_countries(self) -> list[str]:
+        """
+        List all countries that have video data stored in Redis.
+
+        Returns:
+            Sorted list of country codes.
+        """
+        keys = self._client.keys("video:*:*")
+        return sorted({k.split(":")[1] for k in keys})
+

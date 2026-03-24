@@ -227,7 +227,7 @@ class YouTubeTrendingProcessor:
         return df
 
     def build_tag_country_engagement(self, df: DataFrame) -> DataFrame:
-        """Aggregate engagement metrics per (video_tag, country).
+        """Aggregate engagement metrics per (tag, country).
 
         ``video_tags`` contains pipe-separated tag strings (YouTube standard, e.g.
         ``'music|pop|2024'``). Tags are lower-cased and trimmed; ``[none]`` /
@@ -256,7 +256,7 @@ class YouTubeTrendingProcessor:
         tags_df = (
             df
             .withColumn(
-                "video_tag",
+                "tag",
                 F.explode(
                     F.split(
                         # strip leading/trailing brackets and stray quotes that
@@ -266,18 +266,18 @@ class YouTubeTrendingProcessor:
                     )
                 ),
             )
-            .withColumn("video_tag", F.trim(F.lower(F.col("video_tag"))))
+            .withColumn("tag", F.trim(F.lower(F.col("tag"))))
             .filter(
-                F.col("video_tag").isNotNull()
-                & (F.col("video_tag") != "")
-                & (F.col("video_tag") != "[none]")
-                & (F.col("video_tag") != "none")
+                F.col("tag").isNotNull()
+                & (F.col("tag") != "")
+                & (F.col("tag") != "[none]")
+                & (F.col("tag") != "none")
             )
         )
 
         agg_df = (
             tags_df
-            .groupBy("video_tag", "country")
+            .groupBy("tag", "country")
             .agg(
                 F.count_distinct("video_id").alias("unique_video_count"),
                 F.avg("engagement_score").alias("avg_engagement_score"),

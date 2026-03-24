@@ -3,55 +3,222 @@
 import logging
 from typing import Optional
 from pathlib import Path
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
+
+from src.redis_client import get_client, ping
 
 logger = logging.getLogger(__name__)
 
 
-def save_to_delta(
+def save_to_redis(
     df: DataFrame,
-    path: str,
-    mode: str = 'overwrite',
-    partition_by: Optional[list] = None,
-    merge_schema: bool = True
-) -> None:
+    table_name: str,
+    host: str = "localhost",
+    port: int = 6379,
+    db: int = 0,
+    ttl: int = 86400,
+    batch_size: int = 500,
+) -> int:
     """
-    Save DataFrame to Delta Lake format (best practice for PySpark).
-    
+    Write a PySpark DataFrame to Redis using data structures suited to each
+    analytics table produced by this pipeline.
+
+    Table  →  Redis strategy
+    ─────────────────────────────────────────────────────────────────────────
+    ``agg_tag_country_engagement``
+        Sorted Set per country:  ``trending:tag:{country}``
+        Score = avg_engagement_score → enables ZREVRANGE for "top-N tags".
+
+    ``agg_country_day_summary``
+        Hash per (country, date):  ``summary:{country}:{date}``
+        Fields = all numeric aggregates → O(1) point lookups for dashboards.
+
+    ``f_youtube_trending``
+        Hash per (video_id, country):  ``video:{country}:{video_id}``
+        Only the top-50 ranked videos per country are written to keep Redis
+        memory bounded while still showcasing the fact-table load pattern.
+    ─────────────────────────────────────────────────────────────────────────
+
     Args:
-        df: Spark DataFrame to save
-        path: File path or Delta table location
-        mode: Save mode ('overwrite', 'append', 'error', 'ignore')
-        partition_by: Optional list of columns to partition by
-        merge_schema: Whether to merge schema on write
-        
+        df:         Spark DataFrame to write.
+        table_name: One of the three table names listed above.
+        host:       Redis server hostname.
+        port:       Redis server port.
+        db:         Redis logical database index.
+        ttl:        Time-to-live in seconds applied to every key (default 24 h).
+        batch_size: Number of rows per Redis pipeline flush (controls memory).
+
+    Returns:
+        Total number of keys written.
+
     Raises:
-        ValueError: If DataFrame is empty
-        Exception: If write operation fails
+        redis.exceptions.ConnectionError: If the Redis server is unreachable.
+        ValueError: If ``table_name`` is not recognised or the DataFrame is empty.
     """
-    row_count = df.count()  # materialise once — reused for guard + log
-    if row_count == 0:
-        raise ValueError("Cannot save empty DataFrame")
+    client = get_client(host=host, port=port, db=db)
+    if not ping(client):
+        raise ConnectionError(f"Cannot reach Redis at {host}:{port}")
 
-    try:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    if df.isEmpty():
+        raise ValueError(f"Cannot save empty DataFrame for table '{table_name}'")
 
-        writer = df.write.format("delta").mode(mode)
+    logger.info("Writing '%s' to Redis (%s:%s db=%s) …", table_name, host, port, db)
 
-        if merge_schema:
-            writer = writer.option("mergeSchema", "true")
+    writers = {
+        "agg_tag_country_engagement": _write_tag_country_engagement,
+        "agg_country_day_summary":    _write_country_day_summary,
+        "f_youtube_trending":         _write_fact_youtube_trending,
+    }
 
-        if partition_by:
-            writer = writer.partitionBy(*partition_by)
+    if table_name not in writers:
+        raise ValueError(
+            f"Unknown table '{table_name}'. Expected one of: {list(writers)}"
+        )
 
-        writer.save(path)
+    total = writers[table_name](df, client, ttl, batch_size)
+    logger.info("Wrote %d keys to Redis for table '%s'", total, table_name)
+    return total
 
-        logger.info(f"Saved {row_count} rows to Delta table at {path}")
 
-    except Exception as e:
-        logger.error(f"Failed to save DataFrame to Delta format at {path}: {e}")
-        raise
+# ---------------------------------------------------------------------------
+# Private helpers — one per table
+# ---------------------------------------------------------------------------
+
+def _write_tag_country_engagement(
+    df: DataFrame, client, ttl: int, batch_size: int
+) -> int:
+    """
+    Sorted Set: ``trending:tag:{country}``  score = avg_engagement_score
+    """
+    cols = {"country", "tag", "avg_engagement_score"}
+    missing = cols - set(df.columns)
+    if missing:
+        raise ValueError(f"agg_tag_country_engagement is missing columns: {missing}")
+
+    total = 0
+    pipe = client.pipeline(transaction=False)
+    pipe_count = 0
+
+    for row in df.select("country", "tag", "avg_engagement_score").toLocalIterator():
+        country = row["country"] or "UNKNOWN"
+        tag     = row["tag"]     or ""
+        score   = float(row["avg_engagement_score"] or 0.0)
+        key     = f"trending:tag:{country}"
+
+        pipe.zadd(key, {tag: score})
+        pipe.expire(key, ttl)
+        pipe_count += 1
+        total += 1
+
+        if pipe_count >= batch_size:
+            pipe.execute()
+            pipe = client.pipeline(transaction=False)
+            pipe_count = 0
+
+    if pipe_count:
+        pipe.execute()
+
+    return total
+
+
+def _write_country_day_summary(
+    df: DataFrame, client, ttl: int, batch_size: int
+) -> int:
+    """
+    Hash: ``summary:{country}:{date}`` — all numeric aggregate fields.
+    """
+    required = {"country", "snapshot_date"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"agg_country_day_summary is missing columns: {missing}")
+
+    # Collect numeric columns to store as hash fields (exclude the key columns)
+    key_cols  = {"country", "snapshot_date"}
+    value_cols = [c for c in df.columns if c not in key_cols]
+
+    total = 0
+    pipe = client.pipeline(transaction=False)
+    pipe_count = 0
+
+    for row in df.toLocalIterator():
+        country = row["country"] or "UNKNOWN"
+        date    = str(row["snapshot_date"])
+        key     = f"summary:{country}:{date}"
+
+        mapping = {
+            col: str(row[col]) if row[col] is not None else "0"
+            for col in value_cols
+        }
+
+        pipe.hset(key, mapping=mapping)
+        pipe.expire(key, ttl)
+        pipe_count += 1
+        total += 1
+
+        if pipe_count >= batch_size:
+            pipe.execute()
+            pipe = client.pipeline(transaction=False)
+            pipe_count = 0
+
+    if pipe_count:
+        pipe.execute()
+
+    return total
+
+
+def _write_fact_youtube_trending(
+    df: DataFrame, client, ttl: int, batch_size: int
+) -> int:
+    """
+    Hash: ``video:{country}:{video_id}`` for top-50 ranked videos per country.
+    Only top-ranked rows are written to keep Redis memory bounded.
+    """
+    required = {"country", "video_id", "daily_rank"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"f_youtube_trending is missing columns: {missing}")
+
+    # Keep only the top-50 ranked videos per country to bound memory usage
+    from pyspark.sql.window import Window
+    window = Window.partitionBy("country").orderBy(F.col("daily_rank").asc())
+    top_df = (
+        df.withColumn("_rn", F.row_number().over(window))
+          .filter(F.col("_rn") <= 50)
+          .drop("_rn")
+    )
+
+    key_cols   = {"country", "video_id"}
+    value_cols = [c for c in top_df.columns if c not in key_cols]
+
+    total = 0
+    pipe = client.pipeline(transaction=False)
+    pipe_count = 0
+
+    for row in top_df.toLocalIterator():
+        country  = row["country"]  or "UNKNOWN"
+        video_id = row["video_id"] or "UNKNOWN"
+        key      = f"video:{country}:{video_id}"
+
+        mapping = {
+            col: str(row[col]) if row[col] is not None else ""
+            for col in value_cols
+        }
+
+        pipe.hset(key, mapping=mapping)
+        pipe.expire(key, ttl)
+        pipe_count += 1
+        total += 1
+
+        if pipe_count >= batch_size:
+            pipe.execute()
+            pipe = client.pipeline(transaction=False)
+            pipe_count = 0
+
+    if pipe_count:
+        pipe.execute()
+
+    return total
 
 
 def save_to_parquet(
@@ -96,184 +263,3 @@ def save_to_parquet(
         raise
 
 
-def save_to_jdbc(
-    df: DataFrame,
-    jdbc_url: str,
-    table_name: str,
-    mode: str = 'overwrite',
-    properties: Optional[dict] = None
-) -> None:
-    """
-    Save DataFrame to database via JDBC.
-    
-    Args:
-        df: Spark DataFrame to save
-        jdbc_url: JDBC connection URL (e.g., 'jdbc:sqlite:data/mydb.sqlite')
-        table_name: Target table name
-        mode: Save mode ('overwrite', 'append', 'error', 'ignore')
-        properties: JDBC connection properties (user, password, driver, etc.)
-        
-    Raises:
-        ValueError: If DataFrame is empty
-        Exception: If write operation fails
-    """
-    row_count = df.count()  # materialise once — reused for guard + log
-    if row_count == 0:
-        raise ValueError("Cannot save empty DataFrame")
-
-    try:
-        # Default properties for SQLite
-        props = properties or {}
-        if 'driver' not in props and 'sqlite' in jdbc_url.lower():
-            props['driver'] = 'org.sqlite.JDBC'
-
-        df.write.jdbc(url=jdbc_url, table=table_name, mode=mode, properties=props)
-
-        logger.info(f"Saved {row_count} rows to {jdbc_url} table {table_name} (mode={mode})")
-
-    except Exception as e:
-        logger.error(f"Failed to save DataFrame to JDBC {jdbc_url} table {table_name}: {e}")
-        raise
-
-
-def upsert_to_jdbc(
-    df: DataFrame,
-    jdbc_url: str,
-    table_name: str,
-    primary_key: str = 'meta_row_hash',
-    properties: Optional[dict] = None,
-    spark: Optional[SparkSession] = None
-) -> None:
-    """
-    Upsert DataFrame to database via JDBC using hash-based deduplication.
-    
-    This function performs an upsert operation by:
-    1. Reading existing data from the table
-    2. Identifying new and updated records based on primary_key (typically meta_row_hash)
-    3. Deleting old records that will be updated
-    4. Appending all records from the DataFrame
-    
-    Args:
-        df: Spark DataFrame to save (must contain primary_key column)
-        jdbc_url: JDBC connection URL
-        table_name: Target table name
-        primary_key: Column to use for deduplication (default: 'meta_row_hash')
-        properties: JDBC connection properties
-        spark: SparkSession instance (if None, uses df.sparkSession)
-        
-    Raises:
-        ValueError: If DataFrame is empty or missing primary_key column
-        Exception: If write operation fails
-    """
-    row_count = df.count()  # materialise once — reused for guard + log
-    if row_count == 0:
-        raise ValueError("Cannot save empty DataFrame")
-
-    if primary_key not in df.columns:
-        raise ValueError(f"Primary key column '{primary_key}' not found in DataFrame")
-    
-    try:
-        spark = spark or df.sparkSession
-        
-        # Default properties
-        props = properties or {}
-        if 'driver' not in props and 'sqlite' in jdbc_url.lower():
-            props['driver'] = 'org.sqlite.JDBC'
-        
-        # Try to read existing table
-        try:
-            existing_df = spark.read.jdbc(url=jdbc_url, table=table_name, properties=props)
-            
-            # Get hashes from new data
-            new_hashes = df.select(primary_key).distinct()
-            
-            # Filter out existing records that match new hashes
-            existing_df_filtered = existing_df.join(
-                new_hashes,
-                on=primary_key,
-                how='left_anti'  # Keep only records NOT in new data
-            )
-            
-            # Union filtered existing data with new data (upsert)
-            result_df = existing_df_filtered.unionByName(df, allowMissingColumns=True)
-            
-            # Overwrite table with merged data
-            result_df.write.jdbc(url=jdbc_url, table=table_name, mode='overwrite', properties=props)
-            
-            logger.info(f"Upserted {row_count} rows to {table_name}")
-            
-        except Exception as read_error:
-            # Table doesn't exist or can't be read, just write the data
-            logger.info(f"Table {table_name} doesn't exist or can't be read, creating new: {read_error}")
-            df.write.jdbc(url=jdbc_url, table=table_name, mode='overwrite', properties=props)
-            logger.info(f"Created table {table_name} with {row_count} rows")
-        
-    except Exception as e:
-        logger.error(f"Failed to upsert DataFrame to {jdbc_url} table {table_name}: {e}")
-        raise
-
-
-def save_to_s3(
-    df: DataFrame,
-    s3_path: str,
-    file_format: str = 'parquet',
-    mode: str = 'overwrite',
-    partition_by: Optional[list] = None
-) -> None:
-    """
-    Save DataFrame to AWS S3.
-    
-    Args:
-        df: Spark DataFrame to save
-        s3_path: S3 path (e.g., 's3a://bucket-name/path/to/data')
-        file_format: File format ('parquet', 'csv', 'json', 'delta')
-        mode: Save mode ('overwrite', 'append', 'error', 'ignore')
-        partition_by: Optional list of columns to partition by
-        
-    Raises:
-        ValueError: If DataFrame is empty
-        Exception: If write operation fails
-    """
-    row_count = df.count()  # materialise once — reused for guard + log
-    if row_count == 0:
-        raise ValueError("Cannot save empty DataFrame")
-
-    try:
-        writer = df.write.format(file_format).mode(mode)
-
-        if partition_by:
-            writer = writer.partitionBy(*partition_by)
-
-        writer.save(s3_path)
-
-        logger.info(f"Saved {row_count} rows to {s3_path} (format: {file_format})")
-
-    except Exception as e:
-        logger.error(f"Failed to save DataFrame to S3: {e}")
-        raise
-
-
-def read_from_s3(
-    spark: SparkSession,
-    s3_path: str,
-    file_format: str = 'parquet'
-) -> DataFrame:
-    """
-    Read data from S3 into DataFrame.
-    
-    Args:
-        spark: SparkSession instance
-        s3_path: S3 path (e.g., 's3a://bucket-name/path/to/data')
-        file_format: File format ('parquet', 'csv', 'json', 'delta')
-        
-    Returns:
-        Spark DataFrame
-    """
-    try:
-        df = spark.read.format(file_format).load(s3_path)
-        logger.info(f"Read data from {s3_path} (format: {file_format})")
-        return df
-        
-    except Exception as e:
-        logger.error(f"Failed to read from S3: {e}")
-        raise
